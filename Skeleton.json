@@ -1,0 +1,283 @@
+{
+  "$schema": "ESI-Behavioral-Schema-v2.0",
+  "$description": "Skeleton behavioral JSON for ESI \u2192 EST automation pipeline. All fields are empty/null. Populate by passing an ESI document through the extraction layer. v2.0: Added arbitration_blocks grouping, derived_statuses, configuration_options, test_equipment, software_and_sales_codes, expanded preconditions, signal_category, signal_polarity, action/behavior linkage, observable_signals, regulatory_refs.",
+  "feature_name": "",
+  "feature_description": "",
+  "document_id": "",
+  "document_version": "",
+  "software_and_sales_codes": [
+    {
+      "code_type": "",
+      "code_value": "",
+      "description": "",
+      "notes": ""
+    }
+  ],
+  "configuration_options": [
+    {
+      "option_name": "",
+      "optional": null,
+      "applicability": "",
+      "affects_blocks": [],
+      "notes": ""
+    }
+  ],
+  "regulatory_refs": [
+    {
+      "standard": "",
+      "requirement_summary": "",
+      "impact_on_test": ""
+    }
+  ],
+  "system_modules": [
+    {
+      "module_name": "",
+      "module_type": "",
+      "description": "",
+      "can_address": ""
+    }
+  ],
+  "test_equipment": [
+    {
+      "tool_name": "",
+      "purpose": "",
+      "required_for": []
+    }
+  ],
+  "derived_statuses": [
+    {
+      "status_name": "",
+      "description": "",
+      "derived_from": [],
+      "active_definition": "",
+      "inactive_definition": "",
+      "notes": ""
+    }
+  ],
+  "preconditions": {
+    "vehicle_state": [
+      {
+        "parameter": "",
+        "required_state": "",
+        "notes": ""
+      }
+    ],
+    "environmental": [
+      {
+        "parameter": "",
+        "required_state": "",
+        "units": "",
+        "notes": ""
+      }
+    ],
+    "initial_system_state": [
+      {
+        "parameter": "",
+        "required_state": "",
+        "notes": ""
+      }
+    ],
+    "test_resources": [
+      {
+        "resource": "",
+        "notes": ""
+      }
+    ]
+  },
+  "inputs": [
+    {
+      "input_name": "",
+      "source": "",
+      "type": "",
+      "signal_category": "",
+      "signal_polarity": "",
+      "possible_states": [
+        {
+          "state_name": "",
+          "meaning": "",
+          "electrical_value": ""
+        }
+      ],
+      "active_definition": "",
+      "inactive_definition": "",
+      "signal_type": "",
+      "spn": "",
+      "pgn": "",
+      "units": "",
+      "debounce_time": "",
+      "nominal_value": "",
+      "fault_value": "",
+      "notes": ""
+    }
+  ],
+  "outputs": [
+    {
+      "output_name": "",
+      "destination": "",
+      "type": "",
+      "active_behavior": "",
+      "inactive_behavior": "",
+      "pulse_width": "",
+      "units": "",
+      "spn": "",
+      "pgn": "",
+      "fault_recovery": "",
+      "notes": ""
+    }
+  ],
+  "arbitration_blocks": [
+    {
+      "block_id": "",
+      "block_name": "",
+      "description": "",
+      "inputs": [],
+      "outputs": [],
+      "states": [
+        {
+          "state_id": "",
+          "state_name": "",
+          "description": "",
+          "entry_actions": [],
+          "exit_actions": [],
+          "conditions": [
+            {
+              "group_operator": "",
+              "items": [
+                {
+                  "signal": "",
+                  "value": "",
+                  "operator": ""
+                }
+              ]
+            }
+          ],
+          "outputs": [
+            {
+              "signal": "",
+              "value": ""
+            }
+          ],
+          "timeout": ""
+        }
+      ],
+      "state_transitions": [
+        {
+          "from_state": "",
+          "to_state": "",
+          "trigger_conditions": [],
+          "guard_conditions": [],
+          "inhibit_conditions": [],
+          "max_duration": "",
+          "expected_result": ""
+        }
+      ]
+    }
+  ],
+  "system_logic": [
+    {
+      "logic_id": "",
+      "traceability_ref": "",
+      "description": "",
+      "conditions": [
+        {
+          "signal": "",
+          "value": "",
+          "operator": ""
+        }
+      ],
+      "expected_behavior": "",
+      "prohibited_behavior": "",
+      "test_type": "",
+      "validation_type": "",
+      "boundary_cases": []
+    }
+  ],
+  "interlocks": [
+    {
+      "interlock_name": "",
+      "blocking_condition": "",
+      "blocked_behavior": "",
+      "reason": "",
+      "optional": null,
+      "notes": ""
+    }
+  ],
+  "operator_actions": [
+    {
+      "action_id": "",
+      "action": "",
+      "precondition": "",
+      "system_response": "",
+      "expected_physical_behavior": ""
+    }
+  ],
+  "physical_behaviors": [
+    {
+      "behavior_id": "",
+      "linked_action_id": "",
+      "linked_state": "",
+      "trigger": "",
+      "observable_behavior": "",
+      "test_strategy": "",
+      "test_sequence_hint": "",
+      "pass_criteria": "",
+      "fail_criteria": ""
+    }
+  ],
+  "observable_signals": [
+    {
+      "signal_name": "",
+      "type": "",
+      "spn": "",
+      "pgn": "",
+      "pin_location": "",
+      "expected_range": "",
+      "monitoring_tool": "",
+      "purpose": ""
+    }
+  ],
+  "communication_messages": [
+    {
+      "message_name": "",
+      "pgn": "",
+      "spn": "",
+      "message_rate": "",
+      "source_module": "",
+      "destination_module": "",
+      "purpose": "",
+      "signal_values": [
+        {
+          "data_value": "",
+          "meaning": ""
+        }
+      ]
+    }
+  ],
+  "fault_conditions": [
+    {
+      "fault_type": "",
+      "fault_location": "",
+      "detection_time": "",
+      "expected_behavior": "",
+      "propagation": [],
+      "operator_indication": "",
+      "recovery_condition": "",
+      "post_recovery_state": "",
+      "latching": null,
+      "expected_diagnostic": {
+        "spn": "",
+        "fmi": ""
+      }
+    }
+  ],
+  "timers_and_thresholds": [
+    {
+      "parameter_name": "",
+      "type": "",
+      "value_range": "",
+      "units": "",
+      "purpose": "",
+      "access_level": ""
+    }
+  ]
+}

@@ -1,0 +1,26 @@
+# ESI → EST Automatic Generation Pipeline
+# Requirements file — install with: pip install -r requirements.txt
+
+# --- Document reading ---
+python-docx==1.1.2          # DOCX reading and EST DOCX generation
+PyMuPDF==1.24.5             # PDF text extraction (imported as fitz)
+
+# --- LLM / API ---
+requests==2.32.3            # Ollama local API calls (http://localhost:11434)
+
+# --- Data / utilities (stdlib — no install needed, listed for clarity) ---
+# json       (stdlib)
+# re         (stdlib)
+# copy       (stdlib)
+# sys        (stdlib)
+# time       (stdlib)
+# pathlib    (stdlib)
+# argparse   (stdlib)
+# dataclasses (stdlib, Python 3.7+)
+# typing     (stdlib, Python 3.5+)
+# collections (stdlib)
+
+# --- Runtime requirement ---
+# Ollama must be running locally: https://ollama.com
+# Pull the model before running:
+#   ollama pull qwen2.5:14b-instruct-q4_K_M

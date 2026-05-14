@@ -16,15 +16,15 @@ This project attempts to automate that workflow using:
 
 # What is an ESI Document?
 An ESI-style document describes:
-feature behavior
-arbitration logic
-state transitions
-electrical behavior
-CAN communication
-diagnostics
-timing parameters
-fault handling
-safety interlocks
+1)feature behavior
+2)arbitration logic   
+3)state transitions
+4)electrical behavior
+5)CAN communication
+6)diagnostics
+7)timing parameters
+8)fault handling
+9)safety interlocks
 
 # What is an EST Document?
 An EST-style document verifies whether the system behaves correctly.

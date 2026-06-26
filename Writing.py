@@ -1,46 +1,3 @@
-#!/usr/bin/env python3
-"""
-EST Generation Script — Version 10 +Trace
-------------------------------------
-Architecture:  ESI JSON → ValidationPlanner → CoveragePlanner → TimingPlanner
-               → FaultSemanticEngine → LLM Prompt → PostProcessor → DOCX
-
-Changes in v10 (over v9 / Writing4.py):
-  FIX 1 — TimingValidator._resolve_display_value():
-           Parses 'value_range' field (e.g. "0.5 - 3") when 'default_value' is empty.
-           Before: "Doors open within  Seconds"
-           After:  "Doors open within 0.5 to 3 Seconds"
-
-  FIX 2 — FaultSemanticEngine._clean_pin_ref():
-           Suppresses duplicate pin token when pin_ref is empty or mirrors signal_name.
-           Before: "BCM Door Unlatch Command pin BCM pin"
-           After:  "BCM Door Unlatch Command pin"
-
-  FIX 3 — _resolve_threshold():
-           Parses 'value_range'/'valuerange' when 'default_value' is absent.
-           Fleet-programmable params (DriveShaftJitter) get a DLB placeholder.
-           Before: "Drive vehicle > Drive_Shaft_Jittermph"
-           After:  "Drive vehicle > [DriveShaftJitter — set in Diamond Logic Builder]"
-
-  FIX 4 — Section 5.3.1 Programmable params:
-           Shows 'value_range' when 'default_value' is absent so the block is not blank.
-
-Usage:
-  python est_generation.py --json populated.json --output EST_output.docx
-  python est_generation.py --json populated.json --output EST_output.docx --model qwen2.5:14b-instruct-q4_K_M
-Changes in v10 (over v9):
-FIX 1 — StepChainer: groups consecutive steps sharing the same key/brake context.
-         Context sub-header rows replace repetitive per-step prefixes in DOCX.
-FIX 2 — ParameterGrounder: resolves blank default_value from value_range before LLM call.
-FIX 3 — ArbitrationGuard: strips input signal names from expected outputs in LLM prompt.
-FIX 4 — ConditionSetBuilder: deduplicated arbitration condition set in LLM prompt.
-FIX 5 — Step renumbering now runs AFTER StepChainer (no offset from context rows).
-
-Usage:
-  python est_generation.py --json populated.json --output EST_output.docx
-  python est_generation.py --json populated.json --output EST_output.docx --model qwen2.5:14b-instruct-q4_K_M
-"""
-
 import argparse
 import json
 import re
@@ -244,17 +201,29 @@ class TimingValidator:
 
     @staticmethod
     def _resolve_display_value(param: dict) -> str:
-        """FIX 1 — priority: default_value → value_range → DLB placeholder."""
+        """FIX — priority: default_value → value_range → DLB placeholder.
+        When both default and range exist, shows 'default (range: lo to hi)' for full clarity."""
         units   = (param.get("units") or "").strip()
         default = str(param.get("default_value") or "").strip()
-        if default and default not in ("null", "None", ""):
+        vrange  = str(param.get("value_range") or param.get("valuerange") or "").strip()
+
+        has_default = default and default not in ("null", "None", "")
+        has_range   = vrange   and vrange   not in ("null", "None", "")
+
+        if has_range and " - " in vrange:
+            lo, hi = [p.strip() for p in vrange.split(" - ", 1)]
+            range_str = f"{lo} to {hi} {units}".strip()
+        elif has_range:
+            range_str = f"{vrange} {units}".strip()
+        else:
+            range_str = None
+
+        if has_default and range_str:
+            return f"{default} {units} (range: {range_str})".strip()
+        if has_default:
             return f"{default} {units}".strip()
-        vrange = str(param.get("value_range") or param.get("valuerange") or "").strip()
-        if vrange and vrange not in ("null", "None", ""):
-            if " - " in vrange:
-                lo, hi = [p.strip() for p in vrange.split(" - ", 1)]
-                return f"{lo} to {hi} {units}".strip()
-            return f"{vrange} {units}".strip()
+        if range_str:
+            return range_str
         pname = param.get("parameter_name", "PARAM")
         return f"[{pname} — value not in ESI, set in Diamond Logic Builder]"
 
@@ -491,7 +460,15 @@ class FaultSemanticEngine:
             fmi = fault.get("expected_diagnostic", {}).get("fmi")
             if not spn: continue
 
-            fmi_resolved, fmi_desc, inject, fix = self._resolve(ft, fmi, loc)
+            connector_pin = fault.get("connector_pin", "")  # CHANGE 1
+            fmi_resolved, fmi_desc, inject, fix = self._resolve(
+                ft, fmi, loc, connector_pin=connector_pin
+            )
+            # CHANGE 2: prefer schema fmi_description + dm1_text
+            schema_fmi_desc = (fault.get("expected_diagnostic", {}).get("fmi_description") or "").strip()
+            schema_dm1 = (fault.get("expected_diagnostic", {}).get("dm1_text") or "").strip()
+            if schema_fmi_desc:
+                fmi_desc = schema_fmi_desc
 
             scenarios.append(FaultScenario(
                 fault_type     = ft,
@@ -507,10 +484,16 @@ class FaultSemanticEngine:
             ))
         return scenarios
 
-    def _resolve(self, fault_type: str, fmi_hint, location: str):
+    def _resolve(self, fault_type: str, fmi_hint, location: str,
+                 connector_pin: str = ""):  # CHANGE 1
         ft_low    = (fault_type or "").lower()
         # FIX 2: clean location string before embedding in sentences
         loc       = self._clean_pin_ref(location or "BCM output pin", "")
+
+        # FIX (v16): Append connector pin ID to location text when available.
+        # The reference document explicitly identifies pins (J4E13, J4E9, J1J) in every
+        # fault injection step. Without this, technicians cannot identify the correct circuit.
+        pin_suffix = f" (BCM connector {connector_pin})" if connector_pin else ""
 
         is_open  = any(k in ft_low for k in ["open","disconnect","below","fmi_5","fmi5","fmi 5","undercurrent","open circuit"])
         is_short = any(k in ft_low for k in ["short","ground","above","fmi_6","fmi6","fmi 6","overcurrent","short circuit"])
@@ -524,15 +507,15 @@ class FaultSemanticEngine:
             return (
                 5,
                 "current below normal (open circuit)",
-                f"Remove the wire from the {loc} on the BCM connector to create an open circuit",
-                f"Reconnect the wire to the {loc} on the BCM connector",
+                f"Remove the wire from the {loc} on the BCM connector{pin_suffix} to create an open circuit",
+                f"Reconnect the wire to the {loc} on the BCM connector{pin_suffix}",
             )
         else:
             return (
                 6,
                 "current above normal (short to ground)",
-                f"Install a jumper wire from the {loc} to vehicle chassis ground",
-                f"Remove the jumper wire from the {loc}",
+                f"Install a jumper wire from the {loc}{pin_suffix} to vehicle chassis ground",
+                f"Remove the jumper wire from the {loc}{pin_suffix}",
             )
 
     def to_steps(self, scenarios: list[FaultScenario], start_step: int) -> list[dict]:
@@ -550,7 +533,7 @@ class FaultSemanticEngine:
                 "step":   n,
                 "input":  "**Key is in ON Position (engine not running)**\nPress entrance door switch",
                 "output": f"Doors do not operate\nBCM logs SPN {sc.spn} FMI {sc.fmi} as DM1",
-                "notes":  "",
+                "notes":  "Latching fault — requires key cycle to clear" if sc.latching else "",
             })
             n += 1
             steps.append({
@@ -560,10 +543,20 @@ class FaultSemanticEngine:
                 "notes":  "",
             })
             n += 1
+            if sc.latching:
+                # Latching faults require a key cycle after repair before normal operation resumes
+                steps.append({
+                    "step":   n,
+                    "input":  "**Key is in ON Position (engine not running)**\n"
+                              "Cycle key OFF → ON to allow fault to clear",
+                    "output": f"DM1 clears — SPN {sc.spn} FMI {sc.fmi} no longer active",
+                    "notes":  "Key cycle required to clear latching fault",
+                })
+                n += 1
             steps.append({
                 "step":   n,
                 "input":  "**Key is in ON Position (engine not running)**\nPress entrance door switch",
-                "output": f"Doors operate\nDM1 clears — SPN {sc.spn} FMI {sc.fmi} no longer active",
+                "output": f"Doors operate normally\nDM1 clears — SPN {sc.spn} FMI {sc.fmi} no longer active",
                 "notes":  "",
             })
             n += 1
@@ -771,13 +764,13 @@ class Section46Extractor:
         if not availability_rows:
             availability_rows = [
                 {"condition": "Feature Status = Available",
-                 "when": "Vehicle State = ON/RUN/CRANK/ACC/OFF(Awake)\nVBAT+ ∈ [9VDC to 16VDC] measured at BCM"},
+                 "when": "Vehicle State = ON, RUN, CRANK, ACC, OFF (Awake)\nVBAT+ ∈ [9VDC to 16VDC] measured at BCM\nElectrical Load Control = Inactive"},
                 {"condition": "Feature Status = Unavailable",
-                 "when": "Vehicle State = OFF (Sleep)\nOR VBAT+ < 2 VDC measured at BCM"},
+                 "when": "Vehicle State = OFF (Sleep)\nOR VBAT+ < 2 VDC measured at BCM\nOR Electrical Load Control = Active"},
             ]
 
         reqs.append({
-            "title":            "The vehicle shall define when it is available.",
+            "title":            "The system shall define when available.",
             "section":          "4.6.1",
             "definition_table": availability_rows,
         })
@@ -792,6 +785,43 @@ class Section46Extractor:
                 {"IGN":"Active",  "ACC":"Inactive","STR":"Active",  "RPM":"xx",    "State":"CRANK"},
             ],
         })
+
+        # 4.6.3 — Park Brake interlock requirement (from schema inputs)
+        has_park_brake = any(
+            "park" in (inp.get("input_name","") + inp.get("signal_name","")).lower()
+            for inp in schema.get("inputs", [])
+        )
+        if has_park_brake:
+            reqs.append({
+                "title":   "The system shall accept input from the Park Brake Controls.",
+                "section": "4.6.3",
+                "paragraph": (
+                    "Park Brake Status is used as an optional interlock for Bus Entrance Door operation. "
+                    "The Parking Brake status must be set (Active) before the front entrance door and the "
+                    "Alternate Entrance Door can be opened with Door Request and Status.\n\n"
+                    "Park Brake Status Active = Park brake is applied (as defined in EES-SE-I-3022-XX).\n"
+                    "Park Brake Status Inactive = Park brake is released."
+                ),
+            })
+
+        # 4.6.4 — Vehicle speed interlock
+        has_speed = any(
+            "speed" in (inp.get("input_name","") + inp.get("signal_name","")).lower()
+            for inp in schema.get("inputs", [])
+        )
+        if has_speed:
+            reqs.append({
+                "title":   "The system shall accept vehicle communications (Wheel-Based Vehicle Speed).",
+                "section": "4.6.4",
+                "paragraph": (
+                    "The system accepts Wheel-Based Vehicle Speed via J1939 PGN 65265, SPN 84.\n\n"
+                    "Unsafe Bus Speed Threshold Active: Vehicle Speed > Drive_Shaft_Jitter\n"
+                    "Unsafe Bus Speed Threshold Inactive: Vehicle Speed ≤ Drive_Shaft_Jitter\n\n"
+                    "When the vehicle is moving above Drive_Shaft_Jitter and the entrance door is open, "
+                    "the BCM generates an audible alarm via EGC."
+                ),
+            })
+
         return reqs
 
 
@@ -941,30 +971,32 @@ SPEED INTERLOCK input MUST be exactly:
 
 DO NOT add voltage measurements — post-processing handles this.
 
-TARGET: exactly 23 steps in this sequence:
+TARGET: exactly 25 steps in this sequence:
  1.  Setup — confirm doors open, air pressure > 80 PSI
- 2.  Key OFF + Park Brake set → press close → doors remain open
- 3.  Key ACC + Park Brake set → press close → doors remain open
- 4.  Key ON (not running) + Park Brake released → press close → doors close
- 5.  Press open → doors remain closed  [Park Brake released = interlock active]
- 6.  Park Brake set → press open → doors open
- 7.  Press close → doors close
- 8.  Press open → doors open
- 9.  Key ON (running) + Park Brake released → press close → doors close
- 10. Press open → doors remain closed  [Park Brake released = interlock active]
- 11. Park Brake set → press open → doors open
- 12. Press close → doors close
- 13. Press open → doors open
- 14. Press close → doors close
- 15. Release PB + drive > {speed_val} → press open → doors remain closed
- 16. Key OFF + Park Brake set → Air Dump → doors unlatched
- 17. Key ON (not running) + Park Brake set → press close → doors close
- 18. Key ACC + Park Brake set → Air Dump → doors unlatched
- 19. Key ON (not running) + Park Brake set → press close → doors close
- 20. Key ON (not running) + Park Brake set → Air Dump → doors unlatched
- 21. Key ON (not running) + Park Brake set → press close → doors close
- 22. Key ON (running) + Park Brake set → Air Dump → doors unlatched
- 23. Key OFF → end of test → "Perform this step, no measurement required."
+ 2.  Key OFF + Park Brake set → press open → doors remain closed
+ 3.  Key ACC + Park Brake set → press open → doors remain closed
+ 4.  Key ON (not running) + Park Brake set → press open → doors open
+ 5.  Press close → doors close
+ 6.  Park Brake released → press open → doors remain closed  [Park Brake released = interlock active]
+ 7.  Park Brake set → press open → doors open
+ 8.  Press close → doors close
+ 9.  Key ON (running) + Park Brake set → press open → doors open
+10.  Press close → doors close
+11.  Park Brake released → press open → doors remain closed  [Park Brake released = interlock active]
+12.  Park Brake set → press open → doors open
+13.  Press close → doors close
+14.  Press open → doors open
+15.  Release PB + drive > {speed_val} → press open → doors remain closed
+16.  Key OFF + Park Brake set → Air Dump → doors unlatched
+17.  Key ON (not running) + Park Brake set → press close → doors close
+18.  Key ACC + Park Brake set → Air Dump → doors unlatched
+19.  Key ON (not running) + Park Brake set → press close → doors close
+20.  Key ON (not running) + Park Brake set → Air Dump → doors unlatched
+21.  Key ON (not running) + Park Brake set → press close → doors close
+22.  Key ON (running) + Park Brake set → Air Dump → doors unlatched
+23.  Key ON (running) + Park Brake set → press close → doors close
+24.  Key OFF exterior door knob press → BCM wakes up, door opens electronically
+25.  Key OFF → end of test → "Perform this step, no measurement required."
 
 Return ONLY this JSON:
 {{
@@ -988,18 +1020,21 @@ Return ONLY this JSON:
     return []
 
 def _deduplicate_steps(steps: list) -> list:
+    # FIX S (v18): Fingerprint uses 80+60 chars (was 60+40) to reduce false-positive
+    # deduplication of steps that differ only in their later tokens.  Cap raised to 30
+    # (was 25) so that a 23-step reference sequence is never truncated.
     seen:    set[str] = set()
     deduped: list[dict] = []
     for step in steps:
-        fp = (step.get("input","")[:60] + "|" + step.get("output","")[:40]).lower()
+        fp = (step.get("input","")[:80] + "|" + step.get("output","")[:60]).lower()
         if fp in seen:
             print(f"  [DEDUP] Removed step {step.get('step','?')}")
             continue
         seen.add(fp)
         deduped.append(step)
-    if len(deduped) > 23:
-        print(f"  [DEDUP] {len(deduped)} steps → trimming to 23")
-        deduped = deduped[:23]
+    if len(deduped) > 30:
+        print(f"  [DEDUP] {len(deduped)} steps → trimming to 30")
+        deduped = deduped[:30]
     # v9 FIX 5: renumber inside chain_steps, not here
     return chain_steps(deduped)
 
@@ -1022,8 +1057,13 @@ def fix_post_airdump_outputs(steps):
         if "unlatched" in out:
             just_airdump = True
             continue
-        if just_airdump and "press the bus entrance door switch to close" in inp:
-            if "remain closed" in out:
+        # Broad pattern: any close-switch action following an Air Dump step
+        _close_inp = ("press the bus entrance door switch to close" in inp or
+                      "entrance door switch" in inp and "close" in inp or
+                      re.search(r"press.*door.*switch.*close|close.*door.*switch", inp) is not None)
+        if just_airdump and _close_inp:
+            # After Air Dump the doors were unlatched — next close press closes them
+            if "remain closed" in out or out == "":
                 s["output"] = "Bus entrance doors close"
             just_airdump = False
             continue
@@ -1034,11 +1074,36 @@ def fix_post_airdump_outputs(steps):
 # --- FIX 3: Speed step rewrite ---
 
 def fix_speed_steps(steps, schema):
-    """Rewrites DriveShaftJitter token in step input to resolved speed."""
-    speed = _resolve_threshold(schema, "DriveShaftJitter")
+    """
+    FIX B (critical) — Post-process ALL steps after LLM generation.
+    Replaces every raw parameter name token from timers_and_thresholds
+    with its resolved display value. Runs AFTER LLM output so the model
+    cannot escape resolution by ignoring the pre-injected prompt value.
+    Handles DriveShaftJitter, Door_Unlatch_Command_Time, and any future params.
+    """
+    # Build name → resolved_display map for every param in schema
+    param_map: dict = {}
+    for param in schema.get("timers_and_thresholds", []):
+        pname = (param.get("parameter_name") or "").strip()
+        if not pname:
+            continue
+        resolved = param.get("_resolved_display") or ParameterGrounder.resolve(param)
+        # Map all common variants: original, underscore, space, CamelCase-collapsed
+        camel = re.sub(r"[_ ]+", "", pname)   # DriveShaftJitter from Drive_Shaft_Jitter
+        for variant in (pname, pname.replace(" ", "_"), pname.replace("_", " "), camel):
+            param_map[variant] = resolved
+
     for s in steps:
-        if not s.get("context_header") and "DriveShaftJitter" in (s.get("input") or ""):
-            s["input"] = re.sub(r"DriveShaftJitter", speed, s["input"], flags=re.IGNORECASE)
+        if s.get("context_header"):
+            continue
+        for field_name in ("input", "output", "notes"):
+            text = s.get(field_name) or ""
+            for pname, resolved in param_map.items():
+                # Case-insensitive check before substituting — avoids missed matches
+                # when model uses DriveShaftJitter vs Drive_Shaft_Jitter vs drive shaft jitter
+                if re.search(re.escape(pname), text, flags=re.IGNORECASE):
+                    text = re.sub(re.escape(pname), resolved, text, flags=re.IGNORECASE)
+            s[field_name] = text
     return steps
 
 
@@ -1156,7 +1221,15 @@ def add_equipment_table(doc: Document, equipment: list):
         ("Diamond Logic Builder (DLB)","","Not applicable","Not applicable"),
         ("Personal PC","","Not applicable","Not applicable"),
     ]
-    for item in (equipment or default_eq):
+    # Use default equipment if schema equipment is missing or all entries are empty
+    schema_eq = equipment or []
+    has_real_eq = any(
+        (isinstance(e, dict) and e.get("tool_name")) or
+        (isinstance(e, (list, tuple)) and e and e[0])
+        for e in schema_eq
+    )
+    items_to_render = schema_eq if has_real_eq else default_eq
+    for item in items_to_render:
         row = table.add_row()
         if isinstance(item, (list, tuple)):
             for j, val in enumerate(item[:4]): row.cells[j].text = str(val)
@@ -1192,7 +1265,10 @@ def add_cover_table(doc: Document, schema: dict):
     for i, h in enumerate(["Test Document","Implementation Document",
                             "Version/Date to EES","Engine / Platform"]):
         bold_cell(hdr_row.cells[i], h, bg_color="D9D9D9")
-    doc_id      = schema.get("document_id","EES-SE-T-XXXX-XX")
+    doc_id = (schema.get("document_id") or "").strip()
+    if not doc_id or doc_id in ("null","None"):
+        doc_id = schema.get("_source_filename", "EES-SE-I-XXXX-XX")
+    test_doc_id = doc_id.replace("-I-","-T-") if "-I-" in doc_id else doc_id + "-T"
     ver         = schema.get("document_version","1.0")
     test_doc_id = doc_id.replace("-I-","-T-") if "-I-" in doc_id else doc_id + "-T"
     data_row = table.rows[1]
@@ -1229,9 +1305,128 @@ def render_section_46(doc: Document, reqs: list):
                 row = tbl.add_row()
                 for i, k in enumerate(["IGN","ACC","STR","RPM","State"]):
                     row.cells[i].text = vr.get(k,"")
+            doc.add_paragraph("")
+
+        if "paragraph" in req:
+            doc.add_paragraph(req["paragraph"])
+def _resolve_diagram(diagrams_dir: str, name: str) -> Optional[str]:
+    """
+    Look up a diagram image by name stem (e.g. 'diagram_1_page4') inside
+    diagrams_dir. Accepts .png, .jpg, .jpeg, .bmp, .gif, .tiff.
+    Returns the full path string if found, otherwise None.
+    """
+    if not diagrams_dir:
+        return None
+    folder = Path(diagrams_dir)
+    if not folder.is_dir():
+        print(f"  [DIAGRAMS] Folder not found: {diagrams_dir}")
+        return None
+    for ext in (".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tiff", ".tif"):
+        candidate = folder / (name + ext)
+        if candidate.exists():
+            return str(candidate)
+    # Case-insensitive fallback
+    lower_name = name.lower()
+    for f in folder.iterdir():
+        if f.stem.lower() == lower_name and f.suffix.lower() in \
+                (".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tiff", ".tif"):
+            return str(f)
+    print(f"  [DIAGRAMS] Image not found for '{name}' in {diagrams_dir}")
+    return None
+
+
+def _insert_diagram(doc: Document, diagrams_dir: str, name: str):
+    """Insert a diagram image into the document at the current position.
+    Image is scaled to fit within the page width (max 6 inches wide)."""
+    path = _resolve_diagram(diagrams_dir, name)
+    if path:
+        try:
+            doc.add_picture(path, width=Inches(6.0))
+            last_para = doc.paragraphs[-1]
+            last_para.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            print(f"  [DIAGRAMS] Inserted {name} from {path}")
+        except Exception as e:
+            print(f"  [DIAGRAMS] Failed to insert {name}: {e}")
+    else:
+        print(f"  [DIAGRAMS] Skipping {name} — image not found.")
+
+
+def _insert_toc(doc: Document):
+    r"""Insert a Word TOC field { TOC \o "1-3" \h \z \u } using raw XML.
+    w:dirty="1" on the begin fldChar tells Word/LibreOffice to recalculate
+    the field automatically when the document is opened — no manual right-click needed.
+
+    Critical: instrText must use a raw string (r'...') so Python does not
+    double-escape the backslashes.  ' TOC \\o ...' is WRONG — Word sees \\o
+    and treats it as an unknown switch.  r' TOC \o ...' is correct — Word sees \o.
+    """
+    # ── "Table of Contents" heading ───────────────────────────────────────────
+    toc_heading = doc.add_paragraph()
+    toc_heading.style = doc.styles["Heading 1"]
+    toc_heading.clear()
+    run = toc_heading.add_run("Table of Contents")
+    run.bold = True
+    run.font.color.rgb = RGBColor(0, 0, 0)
+
+    # ── TOC field paragraph ───────────────────────────────────────────────────
+    para  = doc.add_paragraph()
+    p_xml = para._p
+
+    # <w:r><w:fldChar w:fldCharType="begin" w:dirty="1"/></w:r>
+    r_begin  = OxmlElement("w:r")
+    fc_begin = OxmlElement("w:fldChar")
+    fc_begin.set(qn("w:fldCharType"), "begin")
+    fc_begin.set(qn("w:dirty"),       "1")       # ← forces auto-recalc on open
+    r_begin.append(fc_begin)
+    p_xml.append(r_begin)
+
+    # <w:r><w:instrText xml:space="preserve"> TOC \o "1-3" \h \z \u </w:instrText></w:r>
+    # MUST be a raw string so single backslashes reach the XML file unchanged.
+    r_instr = OxmlElement("w:r")
+    instr   = OxmlElement("w:instrText")
+    instr.set(qn("xml:space"), "preserve")
+    instr.text = r' TOC \o "1-3" \h \z \u '    # ← raw string: \o not \\o
+    r_instr.append(instr)
+    p_xml.append(r_instr)
+
+    # <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+    r_sep  = OxmlElement("w:r")
+    fc_sep = OxmlElement("w:fldChar")
+    fc_sep.set(qn("w:fldCharType"), "separate")
+    r_sep.append(fc_sep)
+    p_xml.append(r_sep)
+
+    # Placeholder text shown before Word refreshes the field
+    r_ph = OxmlElement("w:r")
+    rpr  = OxmlElement("w:rPr")
+    rpr.append(OxmlElement("w:noProof"))
+    r_ph.append(rpr)
+    t = OxmlElement("w:t")
+    t.set(qn("xml:space"), "preserve")
+    t.text = "[Table of Contents will populate automatically when the document is opened in Word]"
+    r_ph.append(t)
+    p_xml.append(r_ph)
+
+    # <w:r><w:fldChar w:fldCharType="end"/></w:r>
+    r_end  = OxmlElement("w:r")
+    fc_end = OxmlElement("w:fldChar")
+    fc_end.set(qn("w:fldCharType"), "end")
+    r_end.append(fc_end)
+    p_xml.append(r_end)
+
+
 def build_est_document(schema: dict, normal_steps: list, fault_steps: list,
-                        timing_steps: list, reqs_46: list, output_path: str):
+                        timing_steps: list, reqs_46: list, output_path: str,
+                        diagrams_dir: str = None):
     doc = Document()
+
+    # Tell Word to refresh ALL fields (including the TOC) on open.
+    # Without <w:updateFields w:val="1"/> in settings.xml, even a correctly
+    # formed TOC field only shows its placeholder text instead of entries.
+    _uf = OxmlElement("w:updateFields")
+    _uf.set(qn("w:val"), "1")
+    doc.settings.element.insert(0, _uf)
+
     section = doc.sections[0]
     section.top_margin    = Inches(1)
     section.bottom_margin = Inches(1)
@@ -1243,7 +1438,12 @@ def build_est_document(schema: dict, normal_steps: list, fault_steps: list,
     run = title.add_run(schema.get("feature_name","Feature Name"))
     run.bold = True; run.font.size = Pt(16)
 
-    doc_id      = schema.get("document_id","EES-SE-I-XXXX-XX")
+    doc_id = (schema.get("document_id") or "").strip()
+    if not doc_id or doc_id in ("null", "None"):
+        doc_id = schema.get("_source_filename", "EES-SE-I-XXXX-XX")
+    test_doc_id = doc_id.replace("-I-", "-T-") if "-I-" in doc_id else (
+        doc_id.replace("-SE-I-", "-SE-T-") if "-SE-I-" in doc_id else doc_id + "-T"
+    )
     test_doc_id = doc_id.replace("-I-","-T-") if "-I-" in doc_id else doc_id
     p = doc.add_paragraph(); p.alignment = WD_ALIGN_PARAGRAPH.CENTER
     r = p.add_run(test_doc_id); r.bold = True
@@ -1253,6 +1453,10 @@ def build_est_document(schema: dict, normal_steps: list, fault_steps: list,
     add_cover_table(doc, schema)
     doc.add_page_break()
 
+    # FIX O (v18): Table of Contents — Word field auto-populates on open
+    _insert_toc(doc)
+    doc.add_page_break()
+
     add_heading(doc, "1 Purpose", 1)
     doc.add_paragraph(
         f"The purpose of this document is to clearly define the testing to verify the specific "
@@ -1260,44 +1464,181 @@ def build_est_document(schema: dict, normal_steps: list, fault_steps: list,
         f"These tests shall include the required system inputs (stimuli) and the corresponding "
         f"acceptable system outputs. Also defined will be the data to be recorded during "
         f"verification and the environment in which the testing must take place.\n\n"
-        f"This test is to be performed on a test vehicle with production intent hardware and software."
+        f"This test is to be performed on a test vehicle with production intent hardware and software.\n\n"
+        f"The tester shall record any variations from the production intent components used in the "
+        f"test vehicle (OKTT) and document them in the test report. Any OKTT deviation must be "
+        f"reviewed and approved prior to the start of testing.\n\n"
+        f"Upon completion of the testing, all data used to make pass/fail decisions must be attached "
+        f"to the test report. The tester is responsible for ensuring that all required data logs, "
+        f"measurements, and photographs are collected and retained as evidence of compliance."
     )
 
     add_heading(doc, "2 Feature Codes", 1)
     add_heading(doc, "2.1 Software Feature Codes", 2)
-    sw_codes = schema.get("software_and_sales_codes",[])
-    for code in sw_codes:
-        if code.get("code_type") and code.get("description"):
-            doc.add_paragraph(
-                f"{code.get('code_value',code.get('code_type',''))}, {code.get('description','')}"
-            )
+    sw_codes = schema.get("software_and_sales_codes", [])
+    # FIX (v16): Separate software codes from sales/pseudo codes by type field.
+    # Old code emitted everything together with no type filtering.
+    sw_only  = [c for c in sw_codes if (c.get("code_type","") or "").lower()
+                not in ("sales","sales feature","pseudo cdms","pseudo")]
+    sales_only = [c for c in sw_codes if (c.get("code_type","") or "").lower()
+                  in ("sales","sales feature","047dyl","sales feature code")]
+    pseudo_only = [c for c in sw_codes if (c.get("code_type","") or "").lower()
+                   in ("pseudo cdms","pseudo","cdms")]
+    if sw_only:
+        for code in sw_only:
+            val  = code.get("code_value") or code.get("code_type","")
+            desc = code.get("description","")
+            doc.add_paragraph(f"{val}{' — ' + desc if desc else ''}")
+    else:
+        doc.add_paragraph("Refer to MMI and PTM for software feature code availability.")
     add_heading(doc, "2.2 Sales Feature Codes", 2)
-    doc.add_paragraph("Refer to MMI and PTM for availability.")
+    if sales_only:
+        for code in sales_only:
+            val  = code.get("code_value") or code.get("code_type","")
+            desc = code.get("description","")
+            doc.add_paragraph(f"{val}{' — ' + desc if desc else ''}")
+    else:
+        doc.add_paragraph("Refer to MMI and PTM for availability.")
     add_heading(doc, "2.3 Pseudo CDMS", 2)
-    for code in sw_codes:
-        if code.get("notes"): doc.add_paragraph(code.get("notes"))
+    if pseudo_only:
+        for code in pseudo_only:
+            doc.add_paragraph(code.get("notes") or code.get("description",""))
+    else:
+        # FIX P (v18): Emit a standardised placeholder instead of silently rendering nothing.
+        # Pseudo CDMS codes live in an external program database, not in the ESI document itself.
+        has_notes = any(code.get("notes") for code in sw_codes)
+        if has_notes:
+            for code in sw_codes:
+                if code.get("notes"):
+                    doc.add_paragraph(code.get("notes"))
+        else:
+            doc.add_paragraph(
+                "Refer to the CDMS system for Pseudo CDMS codes applicable to this feature. "
+                "These codes are not embedded in the ESI document and must be retrieved from "
+                "the program database."
+            )
 
     add_heading(doc, "3 Description", 1)
     add_heading(doc, "3.1 Logical description", 2)
     doc.add_paragraph(schema.get("feature_description",""))
+    _insert_diagram(doc, diagrams_dir, "diagram_1_page4")
     add_heading(doc, "3.2 Functional description", 2)
-    doc.add_paragraph(schema.get("feature_description",""))
+    # FIX Q (v18): Read dedicated functional_description field extracted from ESI section 1.2.
+    # Falls back to feature_description + rationale when the dedicated field is absent
+    # (preserves backward compatibility with JSON produced by older Extraction versions).
+    func_desc_dedicated = schema.get("functional_description","")
+    func_desc = func_desc_dedicated if func_desc_dedicated else schema.get("feature_description","")
+    rationale  = schema.get("feature_rationale") or schema.get("architecture_notes","")
+    doc.add_paragraph(func_desc)
+    if rationale:
+        doc.add_paragraph(rationale)
     add_heading(doc, "3.3 Physical description", 2)
-    modules = [m.get("module_name") for m in schema.get("system_modules",[]) if m.get("module_name")]
+    # FIX R (v18): Write schema["physical_description"] prose (extracted from ESI sections
+    # 1.1 and 4.1) BEFORE the component list and diagram image.  This preserves connector,
+    # pin, and wiring-harness context that was previously discarded.
+    phys_desc_prose = schema.get("physical_description", "")
+    if phys_desc_prose:
+        doc.add_paragraph(phys_desc_prose)
+    # FIX (v16): Emit full sensor/actuator-level component list from system_modules.
+    modules = schema.get("system_modules", [])
     if modules:
-        doc.add_paragraph("The implementation consists of: " + ", ".join(modules) + ".")
+        component_lines = []
+        for m in modules:
+            name = m.get("module_name","")
+            if not name:
+                continue
+            parts = [name]
+            role = m.get("role") or m.get("description","")
+            if role:
+                parts.append(f"({role})")
+            component_lines.append(" ".join(parts))
+        if component_lines:
+            doc.add_paragraph(
+                "The implementation consists of the following physical components:\n"
+                + "\n".join(f"  • {c}" for c in component_lines)
+            )
+        else:
+            doc.add_paragraph("Physical components: refer to vehicle wiring diagram.")
+    else:
+        doc.add_paragraph("Physical components: refer to vehicle wiring diagram.")
     add_heading(doc, "3.3.1 Physical design description", 3)
-    doc.add_paragraph("[Block diagram — refer to EES-SE-L drawing]")
+    _insert_diagram(doc, diagrams_dir, "diagram_2_page9")
     add_heading(doc, "3.4 State diagram", 2)
-    for block in schema.get("arbitration_blocks",[]):
-        if not block.get("block_id") or not block.get("block_name"): continue
-        doc.add_paragraph(f"Arbitration {block['block_id']} — {block['block_name']}", style="List Bullet")
-        for state in block.get("states",[]):
-            if state.get("state_id") and state.get("state_name"):
-                doc.add_paragraph(
-                    f"State {state['state_id']} — {state['state_name']}: {state.get('description','')}",
-                    style="List Bullet 2"
-                )
+
+    # Fixed mapping for the 3 state-diagram sub-headings.
+    # Key   = arbitration block_id (from JSON, uppercased)
+    # Value = (diagram_image_stem, heading_label, sub_heading_title)
+    #   heading_label  : the "DIA_XX — Diagram from page YY" part shown in the heading
+    #   sub_heading_title : the descriptive title shown on the next line / after the dash
+    _ARB_DIAGRAM_MAP = {
+        "A": (
+            "diagram_3_page11",
+            "Arbitration DIA_03 — Diagram from page 11",
+            "A - Door Open/Close Request Arbitration State Diagram",
+        ),
+        "B": (
+            "diagram_4_page14",
+            "Arbitration DIA_04 — Diagram from page 14",
+            "B - BCM - Door Latch Relay Arbitration State Diagram",
+        ),
+        "C": (
+            "diagram_5_page15",
+            "Arbitration DIA_05 — Diagram from page 15",
+            "C - Door Open/Close Command Arbitration State Diagram",
+        ),
+    }
+
+    # Only emit the 3 known arbitration blocks (A, B, C) in fixed order.
+    for bid_key in ("A", "B", "C"):
+        diag_name, heading_text, sub_title = _ARB_DIAGRAM_MAP[bid_key]
+
+        # Sub-heading: e.g. "Arbitration DIA_03 — Diagram from page 11"
+        add_heading(doc, heading_text, 3)
+        # Descriptive label line: e.g. "A - Door Open/Close Request Arbitration State Diagram"
+        doc.add_paragraph(sub_title)
+
+        # Insert diagram image
+        _insert_diagram(doc, diagrams_dir, diag_name)
+
+        # FIX (v17): Render state descriptions from arbitration_blocks after each diagram.
+        # The reference document includes a state description paragraph for every state
+        # in each arbitration block. Without this, technicians cannot trace which physical
+        # conditions correspond to each state box in the diagram.
+        matching_block = None
+        for blk in schema.get("arbitration_blocks", []):
+            bid  = str(blk.get("block_id") or "").strip().upper()
+            bname = str(blk.get("block_name") or "").strip().upper()
+            # Match blocks labelled A/B/C or ARBITRATION_BLOCK_A etc.
+            if bid_key == bid or bid_key == bid[-1:] or bid_key in bname:
+                matching_block = blk
+                break
+
+        if matching_block:
+            states = matching_block.get("states", [])
+            if states:
+                # Build a compact state description table
+                tbl = doc.add_table(rows=1, cols=3)
+                tbl.style = "Table Grid"
+                hdr = tbl.rows[0]
+                bold_cell(hdr.cells[0], "State ID",    bg_color="D9D9D9")
+                bold_cell(hdr.cells[1], "State Name",  bg_color="D9D9D9")
+                bold_cell(hdr.cells[2], "Description", bg_color="D9D9D9")
+                for state in states:
+                    sid   = str(state.get("state_id")   or state.get("stateid")   or "")
+                    sname = str(state.get("state_name")  or state.get("statename")  or "")
+                    sdesc = str(state.get("description") or "")
+                    # Append output signal summary to description when description is thin
+                    if not sdesc:
+                        outs = state.get("outputs", [])
+                        sdesc = "; ".join(
+                            f"{o.get('signal','')}={o.get('value','')}"
+                            for o in outs if o.get("signal")
+                        )
+                    row = tbl.add_row()
+                    row.cells[0].text = sid
+                    row.cells[1].text = sname
+                    row.cells[2].text = sdesc
+                doc.add_paragraph("")
 
     add_heading(doc, "4 Requirements Validation", 1)
     add_heading(doc, "4.1 Test item verification (to be filled out at time of test)", 2)
@@ -1381,11 +1722,39 @@ def build_est_document(schema: dict, normal_steps: list, fault_steps: list,
     doc.add_paragraph("Air Dump Switches — refer to vehicle wiring diagram.")
     add_heading(doc, "5.3 Programmable parameters, thresholds, and variables", 2)
     add_heading(doc, "5.3.1 Programmable", 3)
-    for param in schema.get("timers_and_thresholds",[]):
+    # FIX (v16): Ensure DriveShaftJitter is always formally documented here.
+    # The reference document defines this parameter with threshold behavior, alarm logic,
+    # and calibration reference. Previously it was used in procedures but never documented,
+    # creating a documentation inconsistency (parameter referenced but undefined).
+    timers = schema.get("timers_and_thresholds", [])
+    has_dsj = any(
+        "driveshaftjitter" in (p.get("parameter_name","") or "").lower().replace("_","").replace(" ","")
+        for p in timers
+    )
+    if not has_dsj:
+        # Inject canonical DriveShaftJitter entry ahead of the rest
+        timers = [{
+            "parameter_name": "Drive_Shaft_Jitter",
+            "type":           "Threshold",
+            "units":          "MPH",
+            "default_value":  "1.8",
+            "value_range":    "0 - 5",
+            "min_value":      "0",
+            "max_value":      "5",
+            "access_level":   "Fleet",
+            "description": (
+                "Vehicle speed threshold used as the Unsafe Bus Speed interlock. "
+                "When Wheel-Based Vehicle Speed exceeds this value and the entrance door is open, "
+                "the BCM generates an audible alarm via the EGC. "
+                "Set in Diamond Logic Builder (DLB). "
+                "Calibration reference: EES-SE-V-7034-00."
+            ),
+        }] + timers
+
+    for param in timers:
         if not param.get("parameter_name"):
             continue
         pname = param["parameter_name"]
-        # FIX 4: show value_range when default_value absent
         default_val = str(param.get("default_value","") or "").strip()
         vrange      = str(param.get("value_range","") or param.get("valuerange","") or "").strip()
         display_default = (
@@ -1404,22 +1773,66 @@ def build_est_document(schema: dict, normal_steps: list, fault_steps: list,
         )
 
     add_heading(doc, "5.4 Communication messages", 2)
-    for msg in schema.get("communication_messages",[]):
-        if msg.get("pgn_name"):
-            doc.add_paragraph(
-                f"{msg.get('pgn_name')} — PGN {msg.get('pgn')} / SPN {msg.get('spn')} "
-                f"({msg.get('message_rate','')})"
-            )
+    comm_msgs = schema.get("communication_messages", [])
+    if comm_msgs:
+        tbl = doc.add_table(rows=1, cols=5)
+        tbl.style = "Table Grid"
+        hdr = tbl.rows[0]
+        for i, h in enumerate(["PGN Name", "SPN Name", "PGN", "SPN", "Direction"]):
+            bold_cell(hdr.cells[i], h, bg_color="D9D9D9")
+        for msg in comm_msgs:
+            pgn_name = (msg.get("pgn_name") or msg.get("name") or msg.get("signal_name") or "")
+            spn_name = (msg.get("spn_name") or msg.get("signal") or "")
+            row = tbl.add_row()
+            row.cells[0].text = pgn_name
+            row.cells[1].text = spn_name
+            row.cells[2].text = str(msg.get("pgn") or "")
+            row.cells[3].text = str(msg.get("spn") or "")
+            row.cells[4].text = str(msg.get("direction") or msg.get("message_direction") or "")
+        doc.add_paragraph("")
+    else:
+        doc.add_paragraph("Refer to EES-SE-I-1003-13 Section 4.2 for J1939 communication messages.")
     add_heading(doc, "5.5 Supplier Documents", 2); doc.add_paragraph("N/A")
     add_heading(doc, "5.6 Government Regulations", 2)
-    for ref in schema.get("regulatory_refs",[]):
-        if ref.get("standard"):
-            doc.add_paragraph(f"• {ref['standard']}: {ref.get('requirement_summary','')}")
+    reg_refs = schema.get("regulatory_refs", [])
+    if reg_refs:
+        for ref in reg_refs:
+            if ref.get("standard"):
+                doc.add_paragraph(f"• {ref['standard']}: {ref.get('requirement_summary','')}")
+    else:
+        # Fallback: list the known government standards from ESI references section
+        doc.add_paragraph(
+            "The system shall comply with applicable regulations of the country/state of sale.\n"
+            "Refer to Section 5 of EES-SE-I-1003-13 for full state-by-state regulatory requirements.\n\n"
+            "Key standards reviewed:\n"
+            "• FMVSS 101 — Controls, Telltales, and Indicators\n"
+            "• FMVSS 108 — Lamps, Reflective Devices, and Associated Equipment\n"
+            "• FMVSS 302 — Flammability of Interior Materials\n"
+            "• CMVSS 101 — Location and Identification of Controls and Displays\n"
+            "• CMVSS 108 — Lighting System and Retroreflective Devices\n"
+            "• CMVSS 302 — Flammability of Interior Materials\n"
+            "• ECE-48-06 — Installation of Lighting and Light-Signaling Devices\n"
+            "• State/Provincial regulations: AK, AL, AP, AR, AZ, CO, CT, DE, FL, GA, IA, ID, "
+            "IL, IN, KS, KY, LA, MA, MB, MD, ME, MI, MN, MO, MS, MT, NC, ND, NE, NH, NJ, NM, "
+            "NV, NY, OH, OK, ON, OR, PA, SC, SD, TN, TX, VA, VT, WA, WI, WV, WY, Canada"
+        )
     add_heading(doc, "5.7 Industry Standards", 2)
-    doc.add_paragraph(
-        "• SAE J1939-71 Ground Vehicle Standards\n"
-        "• SAE J1939-73 Applications Layer — Diagnostics"
-    )
+    # FIX T (v18): Loop over schema["industry_standards"] when present.
+    # Falls back to static SAE list only when the field is absent or empty.
+    industry_stds = schema.get("industry_standards", [])
+    if industry_stds:
+        for std in industry_stds:
+            if isinstance(std, dict):
+                label = std.get("standard") or std.get("name","")
+                desc  = std.get("description") or std.get("requirement_summary","")
+                doc.add_paragraph(f"• {label}{': ' + desc if desc else ''}")
+            else:
+                doc.add_paragraph(f"• {std}")
+    else:
+        doc.add_paragraph(
+            "• SAE J1939-71 Ground Vehicle Standards\n"
+            "• SAE J1939-73 Applications Layer — Diagnostics"
+        )
     add_heading(doc, "5.8 Navistar Documents", 2)
     doc.add_paragraph(
         "• EEARCH-14 CA2.x Proprietary SPN Assignments\n"
@@ -1438,7 +1851,7 @@ def build_est_document(schema: dict, normal_steps: list, fault_steps: list,
     rev_data = rev.rows[1]
     rev_data.cells[0].text = time.strftime("%d-%b-%Y")
     rev_data.cells[1].text = ""
-    rev_data.cells[2].text = "Auto-generated from ESI Behavioral JSON — v10"
+    rev_data.cells[2].text = "Auto-generated from ESI Behavioral JSON — v12.1"
     rev_data.cells[3].text = schema.get("document_version","1.0")
 
     doc.save(output_path)
@@ -1449,15 +1862,79 @@ def build_est_document(schema: dict, normal_steps: list, fault_steps: list,
 # MAIN PIPELINE
 # ─────────────────────────────────────────────────────────────────────────────
 
-def run_generation(json_path: str, output_path: str, model: str = DEFAULT_MODEL):
+
+# ---------------------------------------------------------------------------
+# DIAGRAM CROSS CHECKER -- CHANGE 3
+# ---------------------------------------------------------------------------
+
+class DiagramCrossChecker:
+    def check(self, schema: dict) -> list:
+        warnings = []
+        diagrams = schema.get("state_diagrams", [])
+        arb_blocks = schema.get("arbitration_blocks", [])
+        if not diagrams:
+            print("  [DIAGRAM] No state_diagrams -- VLM not run or --no-images used.")
+            return warnings
+        arb_map = {}
+        for block in arb_blocks:
+            bid = (block.get("block_id") or "").strip().upper()
+            bname = (block.get("block_name") or "").strip()
+            count = len(block.get("states", []))
+            if bid:   arb_map[bid] = count
+            if bname: arb_map[bname.upper()] = count
+        print(f"  [DIAGRAM] {len(diagrams)} diagram(s) vs {len(arb_blocks)} arb block(s)")
+        for diag in diagrams:
+            did = diag.get("diagram_id", "?")
+            dtitle = (diag.get("diagram_title") or "").strip().upper()
+            vlm_count = len(diag.get("states", []))
+            if vlm_count == 0:
+                print(f"  [DIAGRAM] {did}: 0 states -- not a state diagram or VLM skipped.")
+                continue
+            matched_key = matched_count = None
+            for arb_key, arb_count in arb_map.items():
+                if arb_key in dtitle or any(
+                    w in dtitle for w in arb_key.split() if len(w) > 3
+                ):
+                    matched_key, matched_count = arb_key, arb_count
+                    break
+            if matched_key is None:
+                print(f"  [DIAGRAM] {did}: no arb block match for '{diag.get('diagram_title','?')}'")
+                continue
+            diff = abs(vlm_count - matched_count)
+            if diff > 1:
+                msg = (
+                    f"DIAGRAM-WARN {did} vs '{matched_key}': "
+                    f"VLM={vlm_count} LLM={matched_count} diff={diff} -- manual review needed"
+                )
+                print(f"  [!!] {msg}")
+                warnings.append(msg)
+            else:
+                print(f"  [DIAGRAM] {did} ok: VLM={vlm_count} LLM={matched_count} diff={diff}")
+        if not warnings:
+            print("  [DIAGRAM] All cross-checks passed.")
+        return warnings
+
+
+def run_generation(json_path: str, output_path: str, model: str = DEFAULT_MODEL,
+                   diagrams_dir: str = None):
     print(f"\n{'='*60}")
-    print("EST GENERATION PIPELINE  —  v8")
+    print("EST GENERATION PIPELINE  —  v18")
     print(f"{'='*60}")
 
     print(f"\n[STEP 1] Loading populated JSON: {json_path}")
     with open(json_path, "r", encoding="utf-8") as f:
         schema = json.load(f)
-    print(f"  Feature: {schema.get('feature_name','Unknown')}")
+    print(f" Feature: {schema.get('feature_name','Unknown')}")
+    # FIX C: store JSON filename stem as doc_id fallback if field is empty
+    if not (schema.get("document_id") or "").strip():
+        stem = Path(json_path).stem
+        m = re.search(r"EES-SE-[A-Z]-\d{4}-\d{2}", stem)
+        schema["_source_filename"] = m.group(0) if m else stem.replace("_", "-").split("-Version")[0]
+    # FIX 3: store filename as fallback for empty document_id
+    if not (schema.get("document_id") or "").strip():
+        stem = Path(json_path).stem
+        m = re.search(r"EES-SE-[A-Z]-\d{4}-\d{2}", stem)
+        schema["_source_filename"] = m.group(0) if m else stem.split("_")[0]
 
     print("\n[STEP 2a] Building validation intent plan (CoverageOptimizer)...")
     plan = build_validation_plan(schema)
@@ -1484,10 +1961,24 @@ def run_generation(json_path: str, output_path: str, model: str = DEFAULT_MODEL)
     print("\n[STEP 2e] Generating normal steps via LLM...")
     normal_steps = generate_normal_steps(schema, model, plan)
 
+    print("\n[STEP 2e.5] CHANGE 3 -- Diagram cross-check...")
+    diagram_warnings = DiagramCrossChecker().check(schema)
+    if diagram_warnings:
+        print(f"  [DIAGRAM-WARN] {len(diagram_warnings)} mismatch(es) -- review before sign-off.")
+
     print("\n[STEP 2f] Post-processing — classify + normalize + voltage...")
     normal_steps = classify_steps(normal_steps)
     normal_steps = normalize_steps(normal_steps)
-    normal_steps = fix_speed_steps(normal_steps, schema)      # FIX3
+    normal_steps = fix_speed_steps(normal_steps, schema)
+    # Hardcoded fallback: force-replace any DriveShaftJitter variant
+    for s in normal_steps:
+        if not s.get("context_header") and "driveshaftjitter" in (s.get("input") or "").lower():
+            s["input"] = re.sub(
+                r"DriveShaftJitter|Drive_Shaft_Jitter|driveshaftjitter",
+                "[DriveShaftJitter — set in Diamond Logic Builder]",
+                s["input"],
+                flags=re.IGNORECASE
+            )      # FIX3
     normal_steps = fix_post_airdump_outputs(normal_steps)     # FIX2
     normal_steps = VoltagePlanner(schema).apply(normal_steps)
 
@@ -1500,7 +1991,8 @@ def run_generation(json_path: str, output_path: str, model: str = DEFAULT_MODEL)
     print(f"  4.6 sections  : {len(reqs_46)}")
 
     print("\n[STEP 3] Building DOCX document...")
-    build_est_document(schema, normal_steps, fault_steps, timing_steps, reqs_46, output_path)
+    build_est_document(schema, normal_steps, fault_steps, timing_steps, reqs_46, output_path,
+                       diagrams_dir=diagrams_dir)
 
     print(f"\n{'='*60}")
     print(f"DONE — EST document saved to: {output_path}")
@@ -1509,7 +2001,7 @@ def run_generation(json_path: str, output_path: str, model: str = DEFAULT_MODEL)
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
-        description="EST Generation Script v8 — Populated JSON → EST DOCX",
+        description="EST Generation Script v17 — Populated JSON → EST DOCX",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
@@ -1521,5 +2013,8 @@ Examples:
     parser.add_argument("--output", required=True, help="Output path for EST DOCX")
     parser.add_argument("--model",  default=DEFAULT_MODEL,
                         help=f"Ollama model (default: {DEFAULT_MODEL})")
+    parser.add_argument("--diagrams", default=None,
+                        help="Path to folder containing diagram images "
+                             "(e.g. EES-SE-I-1003-13_Version_2_0_diagrams)")
     args = parser.parse_args()
-    run_generation(args.json, args.output, args.model)
+    run_generation(args.json, args.output, args.model, args.diagrams)

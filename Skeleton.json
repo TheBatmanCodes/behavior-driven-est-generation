@@ -1,6 +1,6 @@
 {
-  "$schema": "ESI-Behavioral-Schema-v2.0",
-  "$description": "Skeleton behavioral JSON for ESI \u2192 EST automation pipeline. All fields are empty/null. Populate by passing an ESI document through the extraction layer. v2.0: Added arbitration_blocks grouping, derived_statuses, configuration_options, test_equipment, software_and_sales_codes, expanded preconditions, signal_category, signal_polarity, action/behavior linkage, observable_signals, regulatory_refs.",
+  "$schema": "ESI-Behavioral-Schema-v3.0",
+  "$description": "Skeleton behavioral JSON for ESI → EST automation pipeline. All fields are empty/null. Populate by passing an ESI document through the extraction layer. v2.0: Added arbitration_blocks grouping, derived_statuses, configuration_options, test_equipment, software_and_sales_codes, expanded preconditions, signal_category, signal_polarity, action/behavior linkage, observable_signals, regulatory_refs.",
   "feature_name": "",
   "feature_description": "",
   "document_id": "",
@@ -266,8 +266,12 @@
       "latching": null,
       "expected_diagnostic": {
         "spn": "",
-        "fmi": ""
-      }
+        "fmi": "",
+        "fmi_description": "",
+        "lamp": "",
+        "dm1_text": ""
+      },
+      "connector_pin": ""
     }
   ],
   "timers_and_thresholds": [
@@ -277,7 +281,13 @@
       "value_range": "",
       "units": "",
       "purpose": "",
-      "access_level": ""
+      "access_level": "",
+      "default_value": "",
+      "min_value": "",
+      "max_value": "",
+      "description": ""
     }
-  ]
+  ],
+  "state_diagrams": [],
+  "connector_pins": {}
 }
